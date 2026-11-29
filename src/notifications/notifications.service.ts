@@ -1,6 +1,13 @@
-import { Injectable, Logger } from '@nestjs/common';
+import {
+  ForbiddenException,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
 import { Resend } from 'resend';
 import { PrismaService } from '../prisma/prisma.service.js';
+import { Actor } from '../common/auth/actor.js';
+import { Prisma } from '../generated/prisma/client.js';
 
 @Injectable()
 export class NotificationsService {
@@ -106,6 +113,127 @@ export class NotificationsService {
     }
 
     this.logger.log(`Processed ${pending.length} pending email(s)`);
+  }
+
+  // ============================================================
+  // 1. СПИСОК IN_APP-УВЕДОМЛЕНИЙ
+  // ============================================================
+
+  /**
+   * Список IN_APP-уведомлений текущего пользователя.
+   * Сортировка: сначала новые.
+   * unreadOnly=true — только непрочитанные (для страницы «Уведомления»).
+   */
+  async list(
+    actor: Actor,
+    query: {
+      limit?: number;
+      offset?: number;
+      unreadOnly?: boolean;
+    },
+  ) {
+    const limit = query.limit ?? 20;
+    const offset = query.offset ?? 0;
+
+    const where: Prisma.NotificationWhereInput = {
+      userId: actor.id,
+      channel: 'IN_APP',
+      ...(query.unreadOnly ? { readAt: null } : {}),
+    };
+
+    const [items, total] = await this.prisma.$transaction([
+      this.prisma.notification.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+        skip: offset,
+        take: limit,
+      }),
+      this.prisma.notification.count({ where }),
+    ]);
+
+    return {
+      items,
+      total,
+      limit,
+      offset,
+      hasMore: offset + items.length < total,
+    };
+  }
+
+  // ============================================================
+  // 2. СЧЁТЧИК НЕПРОЧИТАННЫХ
+  // ============================================================
+
+  /**
+   * Только количество — для бейджа на фронте.
+   * Лёгкий запрос: count без выборки данных.
+   */
+  async unreadCount(actor: Actor) {
+    const count = await this.prisma.notification.count({
+      where: {
+        userId: actor.id,
+        channel: 'IN_APP',
+        readAt: null,
+      },
+    });
+    return { unreadCount: count };
+  }
+
+  // ============================================================
+  // 3. ОТМЕТИТЬ ПРОЧИТАННЫМ
+  // ============================================================
+
+  /**
+   * Отметить одно уведомление прочитанным.
+   * Идемпотентно: повторный вызов на уже прочитанном — не ошибка.
+   */
+  async markRead(notificationId: string, actor: Actor) {
+    const notification = await this.prisma.notification.findUnique({
+      where: { id: notificationId },
+      select: { id: true, userId: true, channel: true, readAt: true },
+    });
+
+    if (!notification) {
+      throw new NotFoundException('Уведомление не найдено');
+    }
+    if (notification.userId !== actor.id) {
+      // 404, а не 403 — не палим существование чужого уведомления.
+      throw new NotFoundException('Уведомление не найдено');
+    }
+    if (notification.channel !== 'IN_APP') {
+      throw new ForbiddenException('Можно отмечать только IN_APP-уведомления');
+    }
+    if (notification.readAt) {
+      return { ok: true }; // уже прочитано — идемпотентно
+    }
+
+    await this.prisma.notification.update({
+      where: { id: notificationId },
+      data: { readAt: new Date() },
+    });
+
+    return { ok: true };
+  }
+
+  // ============================================================
+  // 4. ОТМЕТИТЬ ВСЕ ПРОЧИТАННЫМИ
+  // ============================================================
+
+  /**
+   * Отметить все непрочитанные IN_APP-уведомления текущего пользователя.
+   * Возвращает количество обновлённых.
+   */
+  async markAllRead(actor: Actor) {
+    const result = await this.prisma.notification.updateMany({
+      where: {
+        userId: actor.id,
+        channel: 'IN_APP',
+        readAt: null,
+      },
+      data: { readAt: new Date() },
+    });
+
+    return { updated: result.count };
   }
 
   /**
