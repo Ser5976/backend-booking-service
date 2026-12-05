@@ -50,8 +50,8 @@ export class AdminController {
   }
 
   @Post('users/:id/restore')
-  restore(@Param('id') id: string) {
-    return this.service.restore(id);
+  restore(@Param('id') id: string, @Session() session: UserSession) {
+    return this.service.restore(id, toActor(session.user));
   }
 
   @Delete('users/:id')

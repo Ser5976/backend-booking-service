@@ -123,11 +123,37 @@ export class AdminService {
       throw new BadRequestException('Нельзя снять роль ADMIN с самого себя');
     }
 
-    return this.prisma.user.update({
-      where: { id: userId },
-      data: { role: dto.role },
-      select: { id: true, email: true, role: true, status: true },
+    // Если роль не меняется — не пишем AuditLog (нечего логировать)
+    if (user.role === dto.role) {
+      return this.prisma.user.update({
+        where: { id: userId },
+        data: { role: dto.role },
+        select: { id: true, email: true, role: true, status: true },
+      });
+    }
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const result = await tx.user.update({
+        where: { id: userId },
+        data: { role: dto.role },
+        select: { id: true, email: true, role: true, status: true },
+      });
+
+      // AuditLog — что было, что стало
+      await tx.auditLog.create({
+        data: {
+          actorId: actor.id,
+          action: 'user.set_role',
+          entityType: 'User',
+          entityId: userId,
+          before: { role: user.role },
+          after: { role: dto.role },
+        },
+      });
+
+      return result;
     });
+    return updated;
   }
 
   // ============================================================
@@ -147,32 +173,63 @@ export class AdminService {
       throw new BadRequestException('Нельзя заблокировать самого себя');
     }
 
-    await this.prisma.$transaction([
-      this.prisma.user.update({
+    if (user.status === UserStatus.SUSPENDED) {
+      return { ok: true }; // уже заблокирован — идемпотентно
+    }
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.user.update({
         where: { id: userId },
         data: { status: UserStatus.SUSPENDED },
-      }),
+      });
+
       // Удаляем сессии, чтобы разлогинить
-      this.prisma.session.deleteMany({ where: { userId } }),
-    ]);
+      await tx.session.deleteMany({ where: { userId } });
+
+      await tx.auditLog.create({
+        data: {
+          actorId: actor.id,
+          action: 'user.suspend',
+          entityType: 'User',
+          entityId: userId,
+          before: { status: user.status },
+          after: { status: UserStatus.SUSPENDED },
+        },
+      });
+    });
 
     return { ok: true };
   }
 
-  async restore(userId: string) {
+  async restore(userId: string, actor: Actor) {
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
       select: { id: true, status: true },
     });
     if (!user) throw new NotFoundException('Пользователь не найден');
     if (user.status === UserStatus.ACTIVE) {
-      return { ok: true }; // уже активен
+      return { ok: true };
     }
 
-    return this.prisma.user.update({
-      where: { id: userId },
-      data: { status: UserStatus.ACTIVE, deletedAt: null },
-      select: { id: true, email: true, role: true, status: true },
+    return this.prisma.$transaction(async (tx) => {
+      const result = await tx.user.update({
+        where: { id: userId },
+        data: { status: UserStatus.ACTIVE, deletedAt: null },
+        select: { id: true, email: true, role: true, status: true },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          actorId: actor.id,
+          action: 'user.restore',
+          entityType: 'User',
+          entityId: userId,
+          before: { status: user.status },
+          after: { status: UserStatus.ACTIVE },
+        },
+      });
+
+      return result;
     });
   }
 
@@ -187,7 +244,7 @@ export class AdminService {
     });
     if (!user) throw new NotFoundException('Пользователь не найден');
     if (user.status === UserStatus.DELETED) {
-      return { ok: true };
+      return { ok: true }; // идемпотентно
     }
     if (user.id === actor.id) {
       throw new BadRequestException('Нельзя удалить самого себя');
@@ -221,6 +278,20 @@ export class AdminService {
       });
       await tx.session.deleteMany({ where: { userId } });
       await tx.account.deleteMany({ where: { userId } });
+
+      await tx.auditLog.create({
+        data: {
+          actorId: actor.id,
+          action: 'user.delete',
+          entityType: 'User',
+          entityId: userId,
+          before: { status: user.status, email: user.email },
+          after: {
+            status: UserStatus.DELETED,
+            deletedAt: new Date().toISOString(),
+          },
+        },
+      });
     });
 
     return { ok: true };
