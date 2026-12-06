@@ -3,6 +3,7 @@ import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module.js';
 import type { Request, Response, NextFunction } from 'express';
 import { Logger, ValidationPipe } from '@nestjs/common';
+import { PrismaExceptionFilter } from './common/filters/prisma-exception.filter.js';
 
 async function bootstrap() {
   const logger = new Logger('Bootstrap');
@@ -32,8 +33,10 @@ async function bootstrap() {
       transform: true,
     }),
   );
+  app.useGlobalFilters(new PrismaExceptionFilter());
   const port = process.env.PORT ?? 3000;
   await app.listen(port);
   logger.log(`Server started on port ${port}`);
 }
+
 await bootstrap();
