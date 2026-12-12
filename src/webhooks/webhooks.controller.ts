@@ -14,6 +14,7 @@ import type { Request } from 'express';
 import Stripe from 'stripe';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { StripeService } from '../stripe/stripe.service.js';
+import { BookingPaymentService } from '../bookings/services/booking-payment.service.js';
 
 // Терминальные статусы — оплата по ним не должна подтверждать бронь.
 const TERMINAL_STATUSES: readonly string[] = [
@@ -30,6 +31,7 @@ export class StripeWebhookController {
   constructor(
     private readonly prisma: PrismaService,
     private readonly stripeService: StripeService,
+    private readonly bookingPayment: BookingPaymentService,
   ) {
     this.stripe = this.stripeService.client;
   }
@@ -58,7 +60,7 @@ export class StripeWebhookController {
 
     this.logger.log(`Received Stripe event: ${event.type} (id: ${event.id})`);
 
-    // 2. Идемпотентность.
+    // 2. Идемпотентность: если уже обработан — пропускаем.
     const existingEvent = await this.prisma.stripeWebhookEvent.findUnique({
       where: { eventId: event.id },
     });
@@ -67,7 +69,7 @@ export class StripeWebhookController {
       return { received: true };
     }
 
-    // 3. Сохраняем событие.
+    // 3. Сохраняем событие (upsert — на случай параллельной доставки).
     await this.prisma.stripeWebhookEvent.upsert({
       where: { eventId: event.id },
       create: {
@@ -82,7 +84,7 @@ export class StripeWebhookController {
       },
     });
 
-    // 4. Обработка по типу.
+    // 4. Обработка по типу события.
     try {
       switch (event.type) {
         case 'checkout.session.completed':
@@ -132,15 +134,21 @@ export class StripeWebhookController {
         `Failed to process event ${event.id}: ${message}`,
         stack,
       );
+      // Пробрасываем, чтобы Stripe повторил доставку.
       throw new BadRequestException(`Processing failed: ${message}`);
     }
 
     return { received: true };
   }
 
+  // ============================================================
+  // 1. CHECKOUT SESSION COMPLETED
+  // ============================================================
+
   /**
    * checkout.session.completed / async_payment_succeeded.
-   * Подтверждает бронь. Если бронь уже терминальная — возвращает деньги.
+   * Подтверждает бронь через BookingPaymentService.
+   * Если бронь уже терминальная — возвращает деньги.
    */
   private async handleCheckoutCompleted(event: Stripe.Event) {
     const session = event.data.object as Stripe.Checkout.Session;
@@ -157,14 +165,6 @@ export class StripeWebhookController {
       { expand: ['payment_intent'] },
     );
 
-    const paymentIntent =
-      expandedSession.payment_intent as Stripe.PaymentIntent | null;
-    const paymentIntentId =
-      typeof expandedSession.payment_intent === 'string'
-        ? expandedSession.payment_intent
-        : (paymentIntent?.id ?? null);
-    const chargeId = paymentIntent?.latest_charge as string | null;
-
     const booking = await this.prisma.booking.findUnique({
       where: { id: bookingId },
     });
@@ -180,75 +180,37 @@ export class StripeWebhookController {
       this.logger.warn(
         `Payment for terminal booking ${bookingId} (status=${booking.status}) — refunding`,
       );
-      await this.refundLatePayment(bookingId, paymentIntentId, expandedSession);
+      await this.bookingPayment.refundLatePayment(bookingId, expandedSession);
       return;
     }
 
+    // Если бронь уже CONFIRMED — идемпотентно выходим.
     if (booking.status === 'CONFIRMED') {
       this.logger.log(`Booking ${bookingId} already confirmed, skipping`);
       return;
     }
 
-    await this.prisma.$transaction(async (tx) => {
-      await tx.booking.update({
-        where: { id: bookingId },
-        data: { status: 'CONFIRMED', confirmedAt: new Date() },
-      });
+    // Делегируем подтверждение в BookingPaymentService.
+    // Тот обновит booking + payment + создаст уведомление.
+    await this.bookingPayment.confirmPaidBooking(
+      bookingId,
+      booking,
+      expandedSession,
+    );
 
-      // Обновляем платёж по checkoutSessionId из metadata.
-      const updated = await tx.payment.updateMany({
-        where: {
-          bookingId,
-          metadata: { path: ['checkoutSessionId'], equals: session.id },
-        },
-        data: {
-          status: 'SUCCEEDED',
-          paidAt: new Date(),
-          stripeChargeId: chargeId ?? paymentIntentId,
-          stripePaymentIntentId: paymentIntentId,
-          stripeCustomerId: (expandedSession.customer as string) ?? undefined,
-          method: paymentIntent?.payment_method_types?.[0] ?? 'card',
-        },
-      });
-
-      // Если платежа не было — создаём.
-      if (updated.count === 0) {
-        await tx.payment.create({
-          data: {
-            bookingId,
-            userId: booking.guestId,
-            amount: booking.totalAmount,
-            currency: booking.currency,
-            status: 'SUCCEEDED',
-            paidAt: new Date(),
-            stripePaymentIntentId: paymentIntentId,
-            stripeChargeId: chargeId ?? paymentIntentId,
-            stripeCustomerId: (expandedSession.customer as string) ?? undefined,
-            method: paymentIntent?.payment_method_types?.[0] ?? 'card',
-            metadata: { checkoutSessionId: session.id, recovered: true },
-          },
-        });
-      }
-
-      await tx.notification.create({
-        data: {
-          userId: booking.guestId,
-          type: 'BOOKING_CONFIRMED',
-          channel: 'EMAIL',
-          title: 'Бронирование подтверждено',
-          body: `Ваша оплата прошла успешно. Бронь #${booking.code} подтверждена.`,
-          data: { bookingId },
-        },
-      });
-
-      this.logger.log(
-        `Booking ${bookingId} confirmed via checkout.session.completed`,
-      );
-    });
+    this.logger.log(
+      `Booking ${bookingId} confirmed via checkout.session.completed`,
+    );
   }
+
+  // ============================================================
+  // 2. CHECKOUT SESSION EXPIRED
+  // ============================================================
 
   /**
    * checkout.session.expired — гость не оплатил.
+   * Переводим PENDING → EXPIRED, платёж → FAILED, уведомляем гостя.
+   * updateMany — не падает, если бронь уже не PENDING.
    */
   private async handleCheckoutExpired(event: Stripe.Event) {
     const session = event.data.object as Stripe.Checkout.Session;
@@ -295,13 +257,22 @@ export class StripeWebhookController {
     });
   }
 
+  // ============================================================
+  // 3. PAYMENT INTENT FAILED
+  // ============================================================
+
   /**
    * payment_intent.payment_failed — оплата не прошла.
+   * Платёж → FAILED. Если бронь ещё PENDING — уведомляем гостя.
    */
   private async handlePaymentFailed(event: Stripe.Event) {
     const paymentIntent = event.data.object as Stripe.PaymentIntent;
 
+    // bookingId может быть в metadata payment_intent (мы кладём его
+    // в payment_intent_data.metadata при создании checkout-сессии),
+    // но надёжнее — fallback по stripePaymentIntentId.
     let bookingId: string | undefined = paymentIntent.metadata?.bookingId;
+
     if (!bookingId) {
       const payment = await this.prisma.payment.findFirst({
         where: { stripePaymentIntentId: paymentIntent.id },
@@ -331,6 +302,7 @@ export class StripeWebhookController {
         where: { id: bookingId },
       });
 
+      // Не трогаем терминальные статусы — только PENDING уведомляем.
       if (booking?.status === 'PENDING') {
         await tx.notification.create({
           data: {
@@ -350,9 +322,14 @@ export class StripeWebhookController {
     });
   }
 
+  // ============================================================
+  // 4. REFUND CREATED / UPDATED
+  // ============================================================
+
   /**
    * refund.created / refund.updated — обновляем статус возврата
-   * и связанного платежа.
+   * и связанного платежа. Нужен для асинхронных возвратов
+   * (pending/requires_action → succeeded/failed).
    */
   private async handleRefundUpdated(event: Stripe.Event) {
     const refund = event.data.object as Stripe.Refund;
@@ -365,6 +342,7 @@ export class StripeWebhookController {
       return;
     }
 
+    // Маппинг статусов Stripe → наши.
     const refundStatus =
       refund.status === 'succeeded'
         ? 'PROCESSED'
@@ -414,10 +392,14 @@ export class StripeWebhookController {
     });
   }
 
+  // ============================================================
+  // 5. CHARGE REFUNDED (алиас на refund.updated)
+  // ============================================================
+
   /**
    * charge.refunded — алиас на refund.updated.
    * В charge.refunded объект — Charge, у которого есть refunded/amount_refunded,
-   * но нет refund.metadata. Ищем refund по chargeId.
+   * но нет refund.metadata. Ищем платёж по chargeId.
    */
   private async handleChargeRefunded(event: Stripe.Event) {
     const charge = event.data.object as Stripe.Charge;
@@ -459,88 +441,5 @@ export class StripeWebhookController {
         `charge.refunded: payment ${dbPayment.id} → ${isFullRefund ? 'REFUNDED' : 'PARTIALLY_REFUNDED'}`,
       );
     });
-  }
-
-  /**
-   * Возврат денег за позднюю оплату терминальной брони.
-   */
-  private async refundLatePayment(
-    bookingId: string,
-    paymentIntentId: string | null,
-    session: Stripe.Checkout.Session,
-  ): Promise<void> {
-    if (!paymentIntentId) {
-      this.logger.error(
-        `Cannot refund late payment for booking ${bookingId}: no payment_intent`,
-      );
-      return;
-    }
-
-    try {
-      const refund = await this.stripe.refunds.create({
-        payment_intent: paymentIntentId,
-        reason: 'requested_by_customer',
-        metadata: {
-          bookingId,
-          reason: 'late_payment_for_terminal_booking',
-        },
-      });
-
-      await this.prisma.$transaction(async (tx) => {
-        const payment = await tx.payment.findFirst({
-          where: { bookingId, stripePaymentIntentId: paymentIntentId },
-        });
-
-        await tx.refund.create({
-          data: {
-            bookingId,
-            paymentId: payment?.id ?? null,
-            stripeRefundId: refund.id,
-            amount: refund.amount,
-            currency: refund.currency.toUpperCase(),
-            status: refund.status === 'succeeded' ? 'PROCESSED' : 'REQUESTED',
-            reason: 'late_payment_for_terminal_booking',
-            processedAt: refund.status === 'succeeded' ? new Date() : null,
-          },
-        });
-
-        if (payment) {
-          await tx.payment.update({
-            where: { id: payment.id },
-            data: {
-              status:
-                refund.amount >= payment.amount
-                  ? 'REFUNDED'
-                  : 'PARTIALLY_REFUNDED',
-            },
-          });
-        }
-
-        const booking = await tx.booking.findUnique({
-          where: { id: bookingId },
-        });
-        if (booking) {
-          await tx.notification.create({
-            data: {
-              userId: booking.guestId,
-              type: 'REFUND_PROCESSED',
-              channel: 'IN_APP',
-              title: 'Оплата возвращена',
-              body: `Бронь #${booking.code} уже была недействительна. Оплата возвращена.`,
-              data: { bookingId },
-            },
-          });
-        }
-      });
-
-      this.logger.log(
-        `Late payment refunded: bookingId=${bookingId}, refundId=${refund.id}, sessionId=${session.id}`,
-      );
-    } catch (e: unknown) {
-      const msg = e instanceof Error ? e.message : 'Unknown Stripe error';
-      this.logger.error(
-        `Failed to refund late payment for booking ${bookingId}: ${msg}`,
-      );
-    }
   }
 }
