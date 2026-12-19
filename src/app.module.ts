@@ -24,6 +24,7 @@ import { UsersModule } from './users/users.module.js';
 import { AdminModule } from './admin/admin.module.js';
 import { PayoutsModule } from './payouts/payouts.module.js';
 import { FavoritesModule } from './favorites/favorites.module.js';
+import { ConversationsModule } from './conversations/conversations.module.js';
 
 @Module({
   imports: [
@@ -49,6 +50,7 @@ import { FavoritesModule } from './favorites/favorites.module.js';
     AdminModule,
     PayoutsModule,
     FavoritesModule,
+    ConversationsModule,
   ],
   controllers: [AppController],
   providers: [AppService, { provide: APP_GUARD, useClass: ThrottlerGuard }],
